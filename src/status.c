@@ -1,13 +1,125 @@
+/* _POSIX_C_SOURCE exposes strdup() under -std=c11 (POSIX.1-2008). */
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdio.h>
 #include <dirent.h>
 #include <string.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 
 #include "status.h"
 #include "hash.h"
 #include "ignore.h"
 
-void scan_directory(const char *directory, char tracked_files[][256], unsigned long long tracked_hashes[], int tracked_count, char committed_files[][256], unsigned long long committed_hashes[], int committed_count, int depth) {
+/* Hash table mapping file paths to content hashes with separate chaining. */
+#define HT_BUCKETS 128
+
+typedef struct HNode {
+  char               *key;    /* Heap-allocated file path */
+  unsigned long long  value;
+  struct HNode       *next;
+} HNode;
+
+typedef struct {
+  HNode *buckets[HT_BUCKETS];
+} HTable;
+
+/* DJB2 hash for string path lookup. */
+static unsigned int ht_bucket(const char *key) {
+  unsigned long h = 5381;
+
+  while (*key) {
+    h = ((h << 5) + h) ^ (unsigned char)*key;
+    key++;
+  }
+
+  return (unsigned int)(h % HT_BUCKETS);
+}
+
+static void ht_init(HTable *t) {
+  for (int i = 0; i < HT_BUCKETS; i++) {
+    t->buckets[i] = NULL;
+  }
+}
+
+/* Inserts or updates an entry. Returns 0 on success, -1 on allocation failure. */
+static int ht_insert(HTable *t, const char *key, unsigned long long value) {
+  unsigned int idx = ht_bucket(key);
+  HNode *node = t->buckets[idx];
+
+  while (node != NULL) {
+    if (strcmp(node->key, key) == 0) {
+      node->value = value;
+      return 0;
+    }
+
+    node = node->next;
+  }
+
+  HNode *new_node = malloc(sizeof(HNode));
+
+  if (new_node == NULL) {
+    perror("malloc");
+    return -1;
+  }
+
+  new_node->key = strdup(key);
+
+  if (new_node->key == NULL) {
+    perror("strdup");
+    free(new_node);
+    return -1;
+  }
+
+  new_node->value = value;
+  new_node->next  = t->buckets[idx];
+  t->buckets[idx] = new_node;
+
+  return 0;
+}
+
+/* Returns 1 and sets *value_out if found (value_out optional), or 0 if absent. */
+static int ht_lookup(const HTable *t, const char *key,
+                     unsigned long long *value_out) {
+  unsigned int idx  = ht_bucket(key);
+  const HNode *node = t->buckets[idx];
+
+  while (node != NULL) {
+    if (strcmp(node->key, key) == 0) {
+      if (value_out != NULL) {
+        *value_out = node->value;
+      }
+
+      return 1;
+    }
+
+    node = node->next;
+  }
+
+  return 0;
+}
+
+/* Releases all nodes and heap-allocated keys. */
+static void ht_free(HTable *t) {
+  for (int i = 0; i < HT_BUCKETS; i++) {
+    HNode *node = t->buckets[i];
+
+    while (node != NULL) {
+      HNode *next = node->next;
+      free(node->key);
+      free(node);
+      node = next;
+    }
+
+    t->buckets[i] = NULL;
+  }
+}
+
+/* Recursively scans working directory and prints file status against index and HEAD. */
+static void scan_directory(const char *directory,
+                            const HTable *tracked_ht,
+                            const HTable *committed_ht,
+                            int depth) {
   DIR *dir = opendir(directory);
 
   if (dir == NULL) {
@@ -59,7 +171,7 @@ void scan_directory(const char *directory, char tracked_files[][256], unsigned l
     }
 
     if (S_ISDIR(file_info.st_mode)) {
-      scan_directory(path, tracked_files, tracked_hashes, tracked_count, committed_files, committed_hashes, committed_count, depth + 1);
+      scan_directory(path, tracked_ht, committed_ht, depth + 1);
       continue;
     }
 
@@ -67,24 +179,9 @@ void scan_directory(const char *directory, char tracked_files[][256], unsigned l
       continue;
     }
 
-    int staged = 0;
-    int committed = 0;
+    int staged    = ht_lookup(tracked_ht,   path, NULL);
     unsigned long long committed_hash = 0;
-
-    for (int i = 0; i < tracked_count; i++) {
-      if (strcmp(tracked_files[i], path) == 0) {
-        staged = 1;
-        break;
-      }
-    }
-
-    for (int i = 0; i < committed_count; i++) {
-      if (strcmp(committed_files[i], path) == 0) {
-        committed = 1;
-        committed_hash = committed_hashes[i];
-        break;
-      }
-    }
+    int committed = ht_lookup(committed_ht, path, &committed_hash);
 
     unsigned long long current_hash = calculate_hash(path);
 
@@ -112,6 +209,7 @@ void scan_directory(const char *directory, char tracked_files[][256], unsigned l
 }
 
 int status_repository(void) {
+  /* Load staging index into hash table. */
   FILE *index = fopen(".codevault/index", "r");
 
   if (index == NULL) {
@@ -119,19 +217,25 @@ int status_repository(void) {
     return 1;
   }
 
-  char tracked_files[100][256];
-  unsigned long long tracked_hashes[100];
-  int tracked_count = 0;
+  HTable tracked_ht;
+  ht_init(&tracked_ht);
 
-  while (tracked_count < 100 && fscanf(index, "%255s %llu", tracked_files[tracked_count], &tracked_hashes[tracked_count]) == 2) {
-    tracked_count++;
+  char   index_filename[256];
+  unsigned long long index_hash;
+
+  while (fscanf(index, "%255s %llu", index_filename, &index_hash) == 2) {
+    if (ht_insert(&tracked_ht, index_filename, index_hash) != 0) {
+      fclose(index);
+      ht_free(&tracked_ht);
+      return 1;
+    }
   }
 
   fclose(index);
 
-  char committed_files[100][256];
-  unsigned long long committed_hashes[100];
-  int committed_count = 0;
+  /* Load latest commit entries into hash table. */
+  HTable committed_ht;
+  ht_init(&committed_ht);
 
   FILE *branch = fopen(".codevault/refs/heads/main", "r");
 
@@ -143,13 +247,14 @@ int status_repository(void) {
 
       char commit_path[256];
 
-      snprintf(commit_path, sizeof(commit_path), ".codevault/objects/%llu", commit_hash);
+      snprintf(commit_path, sizeof(commit_path),
+               ".codevault/objects/%llu", commit_hash);
 
       FILE *commit_file = fopen(commit_path, "r");
 
       if (commit_file != NULL) {
         char line[512];
-        int reading_files = 0;
+        int  reading_files = 0;
 
         while (fgets(line, sizeof(line), commit_file) != NULL) {
           if (strncmp(line, "files:", 6) == 0) {
@@ -157,9 +262,18 @@ int status_repository(void) {
             continue;
           }
 
-          if (reading_files && committed_count < 100) {
-            if (sscanf(line, "%255s %llu", committed_files[committed_count], &committed_hashes[committed_count]) == 2) {
-              committed_count++;
+          if (reading_files) {
+            char               committed_filename[256];
+            unsigned long long file_hash;
+
+            if (sscanf(line, "%255s %llu",
+                       committed_filename, &file_hash) == 2) {
+              if (ht_insert(&committed_ht, committed_filename, file_hash) != 0) {
+                fclose(commit_file);
+                ht_free(&tracked_ht);
+                ht_free(&committed_ht);
+                return 1;
+              }
             }
           }
         }
@@ -175,7 +289,10 @@ int status_repository(void) {
   printf("CodeVault status\n");
   printf("================\n\n");
 
-  scan_directory(".", tracked_files, tracked_hashes, tracked_count, committed_files, committed_hashes, committed_count, 0);
+  scan_directory(".", &tracked_ht, &committed_ht, 0);
+
+  ht_free(&tracked_ht);
+  ht_free(&committed_ht);
 
   return 0;
 }
