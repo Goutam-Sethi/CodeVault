@@ -24,17 +24,9 @@ int add_file(const char *filename) {
     return 1;
   }
 
-  FILE *file = fopen(filename, "rb");
-
-  if (file == NULL) {
-    perror("Error opening file");
-    return 1;
-  }
-
-  fclose(file);
-
   unsigned long long new_hash = calculate_hash(filename);
 
+  /* Load index into memory to check status and rewrite in a single pass. */
   FILE *index = fopen(".codevault/index", "r");
 
   if (index == NULL) {
@@ -42,50 +34,58 @@ int add_file(const char *filename) {
     return 1;
   }
 
-  char temp_filename[256];
-  unsigned long long old_hash;
-  int found = 0;
+  typedef struct {
+    char               name[256];
+    unsigned long long hash;
+  } Entry;
 
-  while (fscanf(index, "%255s %llu", temp_filename, &old_hash) == 2) {
-    if (strcmp(temp_filename, filename) == 0) {
-      found = 1;
-      break;
+#define MAX_INDEX_ENTRIES 1024
+
+  Entry entries[MAX_INDEX_ENTRIES];
+  int   count     = 0;
+  int   found_idx = -1;
+
+  char               temp_name[256];
+  unsigned long long temp_hash;
+
+  while (count < MAX_INDEX_ENTRIES &&
+         fscanf(index, "%255s %llu", temp_name, &temp_hash) == 2) {
+    entries[count].hash = temp_hash;
+    strncpy(entries[count].name, temp_name, sizeof(entries[count].name) - 1);
+    entries[count].name[sizeof(entries[count].name) - 1] = '\0';
+
+    if (found_idx < 0 && strcmp(entries[count].name, filename) == 0) {
+      found_idx = count;
     }
+
+    count++;
   }
 
   fclose(index);
 
-  if (found && old_hash == new_hash) {
+  if (found_idx >= 0 && entries[found_idx].hash == new_hash) {
     printf("'%s' is already staged.\n", filename);
     return 0;
   }
 
-  if (found) {
-    FILE *input = fopen(".codevault/index", "r");
+  /* Rewrite index if the file is already staged with different content. */
+  if (found_idx >= 0) {
     FILE *output = fopen(".codevault/index.tmp", "w");
 
-    if (input == NULL || output == NULL) {
+    if (output == NULL) {
       perror("Error updating index");
-
-      if (input != NULL)
-        fclose(input);
-
-      if (output != NULL)
-        fclose(output);
-
       return 1;
     }
 
-    while (fscanf(input, "%255s %llu", temp_filename, &old_hash) == 2) {
-      if (strcmp(temp_filename, filename) == 0) {
+    for (int i = 0; i < count; i++) {
+      if (i == found_idx) {
         fprintf(output, "%s %llu\n", filename, new_hash);
       }
       else {
-        fprintf(output, "%s %llu\n", temp_filename, old_hash);
+        fprintf(output, "%s %llu\n", entries[i].name, entries[i].hash);
       }
     }
 
-    fclose(input);
     fclose(output);
 
     if (remove(".codevault/index") != 0) {
@@ -103,6 +103,7 @@ int add_file(const char *filename) {
     return 0;
   }
 
+  /* Skip staging if content already matches the latest commit. */
   FILE *branch = fopen(".codevault/refs/heads/main", "r");
 
   if (branch != NULL) {
@@ -113,13 +114,14 @@ int add_file(const char *filename) {
 
       char commit_path[256];
 
-      snprintf(commit_path, sizeof(commit_path), ".codevault/objects/%llu", commit_hash);
+      snprintf(commit_path, sizeof(commit_path),
+               ".codevault/objects/%llu", commit_hash);
 
       FILE *commit_file = fopen(commit_path, "r");
 
       if (commit_file != NULL) {
         char line[512];
-        int reading_files = 0;
+        int  reading_files = 0;
 
         while (fgets(line, sizeof(line), commit_file) != NULL) {
           if (strncmp(line, "files:", 6) == 0) {
@@ -128,14 +130,16 @@ int add_file(const char *filename) {
           }
 
           if (reading_files) {
-            char committed_filename[256];
+            char               committed_filename[256];
             unsigned long long committed_hash;
 
-            if (sscanf(line, "%255s %llu", committed_filename, &committed_hash) == 2) {
+            if (sscanf(line, "%255s %llu",
+                       committed_filename, &committed_hash) == 2) {
               if (strcmp(committed_filename, filename) == 0) {
                 if (committed_hash == new_hash) {
                   fclose(commit_file);
-                  printf("'%s' is already committed with the same content.\n", filename);
+                  printf("'%s' is already committed with the same content.\n",
+                         filename);
                   return 0;
                 }
 
