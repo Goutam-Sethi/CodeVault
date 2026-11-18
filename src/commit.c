@@ -5,30 +5,8 @@
 #include "object.h"
 
 int commit_repository(const char *message) {
+  /* Stream staged files into object storage while constructing the commit manifest. */
   FILE *index = fopen(".codevault/index", "r");
-
-  if (index == NULL) {
-    perror("Error opening index");
-    return 1;
-  }
-
-  char filename[256];
-  unsigned long long file_hash;
-  int file_count = 0;
-
-  while (fscanf(index, "%255s %llu", filename, &file_hash) == 2) {
-    file_count++;
-  }
-
-  if (file_count == 0) {
-    fclose(index);
-    printf("Nothing to commit.\n");
-    return 1;
-  }
-
-  fclose(index);
-
-  index = fopen(".codevault/index", "r");
 
   if (index == NULL) {
     perror("Error opening index");
@@ -65,6 +43,10 @@ int commit_repository(const char *message) {
 
   fprintf(commit_file, "\nfiles:\n");
 
+  char               filename[256];
+  unsigned long long file_hash;
+  int                file_count = 0;
+
   while (fscanf(index, "%255s %llu", filename, &file_hash) == 2) {
     if (store_object(filename, file_hash) != 0) {
       fclose(index);
@@ -74,10 +56,18 @@ int commit_repository(const char *message) {
     }
 
     fprintf(commit_file, "%s %llu\n", filename, file_hash);
+    file_count++;
   }
 
   fclose(index);
   fclose(commit_file);
+
+  /* Discard temporary commit manifest if nothing was staged. */
+  if (file_count == 0) {
+    remove(".codevault/commit.tmp");
+    printf("Nothing to commit.\n");
+    return 1;
+  }
 
   unsigned long long commit_hash = calculate_hash(".codevault/commit.tmp");
 
@@ -100,10 +90,12 @@ int commit_repository(const char *message) {
   fclose(branch);
 
   FILE *clear_index = fopen(".codevault/index", "w");
+
   if (clear_index == NULL) {
     perror("Error clearing index");
     return 1;
   }
+
   fclose(clear_index);
 
   printf("Committed successfully.\n");
