@@ -9,3 +9,6 @@ $(TARGET): $(SRC)
 
 clean:
 	rm -f $(TARGET)
+
+test: $(TARGET)
+	./tests/test_codevault.sh
